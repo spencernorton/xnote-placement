@@ -60,7 +60,7 @@ def main() -> None:
     assert metadata["name"] == "XNote Placement"
     assert metadata["shell-version"] == ["50"]
     assert "version" not in metadata
-    assert metadata["version-name"] == "1.2.4"
+    assert metadata["version-name"] == "1.2.5"
     assert metadata["url"] == "https://github.com/spencernorton/xnote-placement"
 
     source = EXTENSION.read_text(encoding="utf-8")
@@ -86,6 +86,23 @@ def main() -> None:
     assert "Gio.FileCreateFlags.PRIVATE" in source
     assert "Gio.FILE_ATTRIBUTE_UNIX_MODE, 0o700" in source
     assert "Gio.FILE_ATTRIBUTE_UNIX_MODE, 0o600" in source
+    assert "file_get_contents" not in source
+    assert "load_contents(" not in source
+    assert "load_bytes(" not in source
+    assert "replace_contents(" not in source
+    assert "make_directory_with_parents(" not in source
+    assert "enumerate_children(" not in source
+    assert "next_file(" not in source
+    assert "query_exists(" not in source
+    assert "logError(" not in source
+    assert "load_contents_async" in source
+    assert "enumerate_children_async" in source
+    assert "next_files_async" in source
+    assert "make_directory_async" in source
+    assert "set_attributes_async" in source
+    assert "replace_contents_bytes_async" in source
+    assert "this._timeoutIds" in source
+    assert "GLib.Source.remove(id)" in source
 
     assert python_comments("#!/usr/bin/env python3\nx = 1\n") == []
     assert python_comments("x = 1  # y\n") and python_comments('def f():\n    """y"""\n')

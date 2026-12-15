@@ -62,11 +62,15 @@ note whose id sorts before a visible one with the same first line then
 swaps records with it for that session.
 
 If a note cannot be matched, it is left exactly where the compositor put it.
-Nothing is guessed. During login and unlock bursts, `_pads()` reuses the
-parsed pad list for 250 ms so adopting every open note does not re-read all
-`info-*` and `content-*` files on the compositor thread for each window, and
-falls back to an immediate re-read when a newly created or renamed window is
-not in the cached list.
+Nothing is guessed. All reads of `~/.config/xnote` and reads/writes of
+`geometry.json` use asynchronous `Gio.File` operations so disk I/O never blocks
+the compositor main thread. During login and unlock bursts, `_pads()` reuses
+the parsed pad list for 250 ms so adopting every open note does not re-read
+all `info-*` and `content-*` files for each window, and falls back to an
+immediate async re-read when a newly created or renamed window is not in the
+cached list. Window adoptions are serialized in a promise queue so notes
+opening together still claim same-titled pads deterministically in `info-*` id
+order without racing on `_claimed`.
 
 ## Storage
 
