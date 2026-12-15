@@ -4,6 +4,19 @@ All notable changes to XNote Placement are documented here.
 
 ## Unreleased
 
+## 1.2.5 — 2026-12-15
+
+- Replace all synchronous file and directory I/O (`GLib.file_get_contents`,
+  `enumerate_children`, `make_directory_with_parents`, `replace_contents`, and
+  synchronous `set_attribute_uint32`) with asynchronous `Gio.File` operations
+  guarded by a `Gio.Cancellable` cancelled in `disable()`.
+- Track all `GLib.timeout_add` source IDs in a top-level `this._timeoutIds`
+  array on the extension instance rather than on per-window entries, removing
+  every active timeout directly in `disable()` with `GLib.Source.remove()`.
+- Consolidate geometry save debouncing onto a single extension-level timeout
+  and serialize store writes so concurrent updates cannot race.
+- Replace deprecated `logError()` calls with `console.error()`.
+
 ## 1.2.4 — 2026-11-27
 
 - Skip idle scheduling in `_onWindowCreated()` for non-normal windows and
