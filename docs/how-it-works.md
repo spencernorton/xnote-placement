@@ -111,9 +111,9 @@ Measured on mutter 50.1, per XNote window:
 Filtering on `wm_class` at `window-created` would ignore every note, and a
 position applied before the window has a size is thrown away. The extension
 re-applies the stored position on every geometry change until the window
-has settled, which converges without a magic delay — and re-applying
-afterwards is the behaviour you want anyway: a note keeps its place when it
-is resized.
+has settled, which converges without a magic delay. Once settled, moves and
+resizes (including from the top or left edge) record the note's new position
+and size, flushing immediately on `grab-op-end` and workspace changes.
 
 Do not read the table as "the first real geometry arrives as
 `size-changed`". Versions 1.0.0–1.0.2 assumed that, and it is not reliable:
@@ -161,10 +161,10 @@ only once it verifies as placed — saved workspace and clamped position — or
 when it settles. Without this the centred default placement was visible for
 a few milliseconds on login before the re-assert moved the note. Three
 guarantees keep the conceal safe: a note already resting on its record when
-the extension enables is never hidden, a 1.5 s fallback reveals a note whose
-monitor is disconnected or whose placement never verifies, and disabling the
-extension or unmanaging the window always reveals it first, so no code path
-can strand an invisible note. Since 1.2.1 that reveal also respects workspace
+the extension enables — or whose saved monitor is disconnected — is never
+hidden, a 1.5 s fallback reveals a note whose placement never verifies, and
+disabling the extension always reveals any still-concealed window first, so no
+code path can strand an invisible note. Since 1.2.1 that reveal also respects workspace
 visibility: `actor.show()` is only called when the window is on the active
 workspace (or on all workspaces) and not minimized, otherwise the actor stays hidden for the compositor to show when
 its workspace becomes active. An unconditional show made notes placed on an

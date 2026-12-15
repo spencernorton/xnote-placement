@@ -4,6 +4,27 @@ All notable changes to XNote Placement are documented here.
 
 ## Unreleased
 
+## 1.2.6 — 2026-12-15
+
+- Stop initiating asynchronous file I/O from `disable()`: flush geometry saves
+  immediately on `grab-op-end` and `workspace-changed`, and lower the non-grab
+  save debounce to 250 ms.
+- Guard every asynchronous continuation with a session-scoped `Gio.Cancellable`
+  identity check so cancelled work from an earlier enable cycle can never leak
+  into a subsequent enable cycle, and isolate per-window errors during initial
+  adoption.
+- Keep notes whose saved monitor is disconnected visible instead of concealing
+  them for 1.5 s or re-concealing on drag, and avoid showing minimized windows
+  when restoring actors on all workspaces.
+- Stop re-applying stored positions during `size-changed` on already-settled
+  windows so top- and left-edge resizes do not snap back, and read logical
+  monitor keys directly from `Meta.MonitorManager` so hot-unplug events never
+  consult a stale cache.
+- Close directory enumerators cleanly with `close_finish()` even when
+  cancelled, recreate the state directory if removed mid-session, reject
+  non-object or non-finite records from `geometry.json`, and remove redundant
+  `try/catch` blocks.
+
 ## 1.2.5 — 2026-12-15
 
 - Replace all synchronous file and directory I/O (`GLib.file_get_contents`,

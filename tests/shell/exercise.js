@@ -106,6 +106,7 @@ new GLib.MainLoop(null,false).run();`;
 
 export async function disabled({expect}) {
     expect(instance._tracked === null && instance._laterIds === null &&
-        instance._timeoutIds === null && instance._ioCancellable === null,
+        instance._timeoutIds === null && instance._ioCancellable === null &&
+        instance._grabOpEndId === null,
     'Disabling retained window handlers, timeouts, or compositor callbacks');
 }
