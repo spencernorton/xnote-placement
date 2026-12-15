@@ -2,23 +2,27 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 
-import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const WM_CLASS = 'xnote';
-const SAVE_DEBOUNCE_MS = 750;
+const SAVE_DEBOUNCE_MS = 250;
 const SETTLE_MS = 500;
 const REVEAL_FALLBACK_MS = 1500;
 const PAD_CACHE_US = 250000;
 const TAG = '\ue000';
 
-function readTextAsync(path, cancellable) {
+function reportError(message, error) {
+    if (!error?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+        console.error(message, error);
+}
+
+function readTextAsync(path, decoder, cancellable) {
     return new Promise(resolve => {
         const file = Gio.File.new_for_path(path);
         file.load_contents_async(cancellable, (src, res) => {
             try {
                 const [ok, bytes] = src.load_contents_finish(res);
-                resolve(ok ? new TextDecoder().decode(bytes) : null);
+                resolve(ok ? decoder.decode(bytes) : null);
             } catch {
                 resolve(null);
             }
@@ -91,17 +95,32 @@ function listNamesAsync(dir, cancellable) {
                     return;
                 }
                 const names = [];
+                const closeAndResolve = result => {
+                    const cancelled = Boolean(cancellable?.is_cancelled());
+                    enumerator.close_async(GLib.PRIORITY_DEFAULT, null, (cSrc, cRes) => {
+                        try {
+                            cSrc.close_finish(cRes);
+                        } catch (e) {
+                            if (!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CLOSED))
+                                reportError('xnote-placement: could not close config directory', e);
+                        }
+                        if (!cancelled)
+                            resolve(cancellable?.is_cancelled() ? [] : result);
+                    });
+                    if (cancelled)
+                        resolve([]);
+                };
                 const next = () => {
                     enumerator.next_files_async(64, GLib.PRIORITY_DEFAULT, cancellable, (eSrc, eRes) => {
                         let infos;
                         try {
                             infos = eSrc.next_files_finish(eRes);
                         } catch {
-                            eSrc.close_async(GLib.PRIORITY_DEFAULT, null, () => resolve(names));
+                            closeAndResolve([]);
                             return;
                         }
                         if (!infos.length) {
-                            eSrc.close_async(GLib.PRIORITY_DEFAULT, null, () => resolve(names));
+                            closeAndResolve(names);
                             return;
                         }
                         for (const info of infos)
@@ -133,28 +152,6 @@ function replaceBytesAsync(file, bytes, cancellable) {
     });
 }
 
-async function writeStoreBytesAsync(storePath, bytes, cancellable) {
-    const store = Gio.File.new_for_path(storePath);
-    await replaceBytesAsync(store, bytes, cancellable);
-    const fileInfo = new Gio.FileInfo();
-    fileInfo.set_attribute_uint32(Gio.FILE_ATTRIBUTE_UNIX_MODE, 0o600);
-    await setAttributesAsync(store, fileInfo, cancellable);
-}
-
-async function flushStoreAsync(storePath, stateDir, bytes) {
-    try {
-        if (stateDir) {
-            await ensureDirectoryAsync(stateDir, null);
-            const dirInfo = new Gio.FileInfo();
-            dirInfo.set_attribute_uint32(Gio.FILE_ATTRIBUTE_UNIX_MODE, 0o700);
-            await setAttributesAsync(stateDir, dirInfo, null);
-        }
-        await writeStoreBytesAsync(storePath, bytes, null);
-    } catch (e) {
-        console.error('xnote-placement: could not save geometry', e);
-    }
-}
-
 function titleOf(content) {
     return content.split('\n')[0]
         .split(TAG)
@@ -171,9 +168,9 @@ export default class XNotePlacementExtension extends Extension {
         this._stateDir = Gio.File.new_for_path(this._storePath).get_parent();
         this._stateDirPrepared = false;
         this._ioCancellable = new Gio.Cancellable();
+        this._decoder = new TextDecoder();
+        this._encoder = new TextEncoder();
         this._store = {};
-        this._dirty = false;
-        this._saveGen = 0;
         this._saveChain = Promise.resolve();
 
         this._claimed = new Map();
@@ -181,10 +178,6 @@ export default class XNotePlacementExtension extends Extension {
         this._padCache = null;
         this._padCacheAt = 0;
         this._padsLoad = null;
-        this._monitorKeysCache = null;
-        this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
-            this._monitorKeysCache = null;
-        });
         this._laters = global.compositor.get_laters();
         this._laterIds = new Set();
         this._timeoutIds = [];
@@ -195,27 +188,25 @@ export default class XNotePlacementExtension extends Extension {
 
         this._createdId = global.display.connect('window-created',
             (_display, win) => this._onWindowCreated(win));
+        this._grabOpEndId = global.display.connect('grab-op-end', (_display, win) => {
+            if (this._tracked?.get(win)?.settled)
+                this._saveNow(win);
+        });
 
         const existingWindows = global.get_window_actors().map(actor => actor.meta_window);
-        this._adoptChain = this._initStore(existingWindows);
+        const cancellable = this._ioCancellable;
+        this._adoptChain = this._initStore(existingWindows, cancellable);
     }
 
     disable() {
-        const pendingSavePath = this._dirty && this._store && this._storePath ? this._storePath : null;
-        const pendingSaveBytes = pendingSavePath
-            ? new TextEncoder().encode(`${JSON.stringify(this._store, null, 1)}\n`)
-            : null;
-        const pendingStateDir = pendingSavePath && !this._stateDirPrepared ? this._stateDir : null;
-
         if (this._createdId) {
             global.display.disconnect(this._createdId);
             this._createdId = null;
         }
-        if (this._monitorsChangedId) {
-            Main.layoutManager.disconnect(this._monitorsChangedId);
-            this._monitorsChangedId = null;
+        if (this._grabOpEndId) {
+            global.display.disconnect(this._grabOpEndId);
+            this._grabOpEndId = null;
         }
-        this._monitorKeysCache = null;
         if (this._laterIds) {
             for (const id of this._laterIds)
                 this._laters.remove(id);
@@ -235,7 +226,7 @@ export default class XNotePlacementExtension extends Extension {
         this._revealTimers = null;
         if (this._earlyConcealed) {
             for (const win of [...this._earlyConcealed])
-                this._restoreNewWindow(win);
+                this._restoreActor(win);
             this._earlyConcealed.clear();
             this._earlyConcealed = null;
         }
@@ -246,22 +237,24 @@ export default class XNotePlacementExtension extends Extension {
                 this._untrack(win, false);
             this._tracked = null;
         }
+        this._claimed?.clear();
         this._claimed = null;
         this._padCache = null;
         this._padCacheAt = 0;
         this._padsLoad = null;
         this._adoptChain = null;
         this._saveChain = null;
-        this._dirty = false;
-        this._saveGen = 0;
         this._store = null;
+        this._decoder = null;
+        this._encoder = null;
         this._stateDirPrepared = false;
         this._stateDir = null;
         this._storePath = null;
         this._configDir = null;
+    }
 
-        if (pendingSavePath)
-            flushStoreAsync(pendingSavePath, pendingStateDir, pendingSaveBytes);
+    _isActive(cancellable) {
+        return Boolean(cancellable) && this._ioCancellable === cancellable && !cancellable.is_cancelled();
     }
 
     _addTimeout(ms, callback) {
@@ -291,93 +284,115 @@ export default class XNotePlacementExtension extends Extension {
         GLib.Source.remove(id);
     }
 
-    async _initStore(existingWindows) {
-        const cancellable = this._ioCancellable;
+    async _initStore(existingWindows, cancellable) {
         try {
             await this._prepareStateStorage(cancellable);
         } catch (e) {
-            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                console.error('xnote-placement: could not prepare state directory', e);
+            reportError('xnote-placement: could not prepare state directory', e);
         }
-        if (!this._tracked || cancellable?.is_cancelled())
+        if (!this._isActive(cancellable))
             return;
         const loaded = await this._loadStore(cancellable);
-        if (!this._tracked || cancellable?.is_cancelled())
+        if (!this._isActive(cancellable))
             return;
         this._store = {...loaded, ...this._store};
         for (const win of existingWindows) {
-            if (!this._tracked || cancellable?.is_cancelled())
+            if (!this._isActive(cancellable))
                 return;
-            await this._adopt(win, true);
+            try {
+                await this._adopt(win, true, cancellable);
+            } catch (e) {
+                reportError('xnote-placement: could not adopt window', e);
+            }
         }
     }
 
     async _prepareStateStorage(cancellable) {
-        await ensureDirectoryAsync(this._stateDir, cancellable);
+        const stateDir = this._stateDir;
+        const storePath = this._storePath;
+        await ensureDirectoryAsync(stateDir, cancellable);
+        if (!this._isActive(cancellable))
+            return;
         const dirInfo = new Gio.FileInfo();
         dirInfo.set_attribute_uint32(Gio.FILE_ATTRIBUTE_UNIX_MODE, 0o700);
-        await setAttributesAsync(this._stateDir, dirInfo, cancellable);
-        const store = Gio.File.new_for_path(this._storePath);
+        await setAttributesAsync(stateDir, dirInfo, cancellable);
+        if (!this._isActive(cancellable))
+            return;
+        const store = Gio.File.new_for_path(storePath);
         const fileInfo = new Gio.FileInfo();
         fileInfo.set_attribute_uint32(Gio.FILE_ATTRIBUTE_UNIX_MODE, 0o600);
         try {
             await setAttributesAsync(store, fileInfo, cancellable);
         } catch (e) {
-            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+            if (!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
                 throw e;
         }
-        if (this._tracked && !cancellable?.is_cancelled())
+        if (this._isActive(cancellable))
             this._stateDirPrepared = true;
     }
 
     async _loadStore(cancellable) {
-        const text = await readTextAsync(this._storePath, cancellable);
-        if (!text)
+        const text = await readTextAsync(this._storePath, this._decoder, cancellable);
+        if (!text || !this._isActive(cancellable))
             return {};
         try {
             const parsed = JSON.parse(text);
-            return typeof parsed === 'object' && parsed !== null ? parsed : {};
+            return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed : {};
         } catch (e) {
-            console.error('xnote-placement: geometry store is corrupt, starting empty', e);
+            reportError('xnote-placement: geometry store is corrupt, starting empty', e);
             return {};
         }
     }
 
     _saveStore() {
-        if (!this._store || !this._storePath)
-            return;
         const cancellable = this._ioCancellable;
+        if (!this._isActive(cancellable) || !this._store || !this._storePath)
+            return;
         const storePath = this._storePath;
-        const bytes = new TextEncoder().encode(`${JSON.stringify(this._store, null, 1)}\n`);
-        const gen = ++this._saveGen;
-        this._dirty = true;
+        const bytes = this._encoder.encode(`${JSON.stringify(this._store, null, 1)}\n`);
         this._saveChain = this._saveChain.then(async () => {
-            if (!this._tracked || cancellable?.is_cancelled())
+            if (!this._isActive(cancellable))
                 return;
             if (!this._stateDirPrepared)
                 await this._prepareStateStorage(cancellable);
-            if (!this._tracked || cancellable?.is_cancelled())
+            if (!this._isActive(cancellable))
                 return;
-            await writeStoreBytesAsync(storePath, bytes, cancellable);
-            if (this._tracked && this._saveGen === gen)
-                this._dirty = false;
+            const store = Gio.File.new_for_path(storePath);
+            try {
+                await replaceBytesAsync(store, bytes, cancellable);
+            } catch (e) {
+                if (!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) || !this._isActive(cancellable))
+                    throw e;
+                this._stateDirPrepared = false;
+                await this._prepareStateStorage(cancellable);
+                if (!this._isActive(cancellable))
+                    return;
+                await replaceBytesAsync(store, bytes, cancellable);
+            }
+            if (!this._isActive(cancellable))
+                return;
+            const fileInfo = new Gio.FileInfo();
+            fileInfo.set_attribute_uint32(Gio.FILE_ATTRIBUTE_UNIX_MODE, 0o600);
+            await setAttributesAsync(store, fileInfo, cancellable);
         }).catch(e => {
-            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                console.error('xnote-placement: could not save geometry', e);
+            reportError('xnote-placement: could not save geometry', e);
         });
     }
 
     async _readPads(cancellable) {
         const configDir = this._configDir;
-        if (!configDir)
+        const decoder = this._decoder;
+        if (!configDir || !decoder || !this._isActive(cancellable))
             return [];
         const names = await listNamesAsync(Gio.File.new_for_path(configDir), cancellable);
-        if (!this._tracked || cancellable?.is_cancelled())
+        if (!this._isActive(cancellable))
             return [];
         const infoNames = names.filter(name => name.startsWith('info-') && !name.endsWith('~'));
         const results = await Promise.all(infoNames.map(async name => {
-            const text = await readTextAsync(GLib.build_filenamev([configDir, name]), cancellable);
-            if (!text)
+            if (!this._isActive(cancellable))
+                return null;
+            const text = await readTextAsync(GLib.build_filenamev([configDir, name]), decoder, cancellable);
+            if (!text || !this._isActive(cancellable))
                 return null;
 
             const line = text.split('\n').find(l => l.startsWith('content '));
@@ -387,31 +402,39 @@ export default class XNotePlacementExtension extends Extension {
             if (!contentName.startsWith('content-') || contentName.includes('/'))
                 return null;
 
-            const content = (await readTextAsync(GLib.build_filenamev([configDir, contentName]), cancellable)) ?? '';
-            return {id: name, title: titleOf(content), hidden: /^hidden 1$/m.test(text)};
+            const content = await readTextAsync(GLib.build_filenamev([configDir, contentName]), decoder, cancellable);
+            if (!this._isActive(cancellable))
+                return null;
+            return {id: name, title: titleOf(content ?? ''), hidden: /^hidden 1$/m.test(text)};
         }));
+        if (!this._isActive(cancellable))
+            return [];
         const pads = results.filter(Boolean);
-        pads.sort((a, b) => a.hidden - b.hidden || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        pads.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
         return pads;
     }
 
-    async _pads(force = false) {
+    async _pads(cancellable, force = false) {
+        if (!this._isActive(cancellable))
+            return [];
         const now = GLib.get_monotonic_time();
         if (!force && this._padCache && now - this._padCacheAt < PAD_CACHE_US)
             return this._padCache;
         if (!force && this._padsLoad)
             return this._padsLoad;
-        const cancellable = this._ioCancellable;
         const load = this._readPads(cancellable);
         this._padsLoad = load;
-        const pads = await load;
-        if (this._padsLoad === load)
-            this._padsLoad = null;
-        if (this._tracked && !cancellable?.is_cancelled()) {
-            this._padCache = pads;
-            this._padCacheAt = GLib.get_monotonic_time();
+        try {
+            const pads = await load;
+            if (this._padsLoad === load && this._isActive(cancellable)) {
+                this._padCache = pads;
+                this._padCacheAt = GLib.get_monotonic_time();
+            }
+            return pads;
+        } finally {
+            if (this._padsLoad === load)
+                this._padsLoad = null;
         }
-        return pads;
     }
 
     _matchPad(win, title, existing, pads) {
@@ -421,7 +444,8 @@ export default class XNotePlacementExtension extends Extension {
             const workspace = win.get_workspace()?.index();
             const here = free.find(p => {
                 const g = this._store[p.id];
-                return g && g.x === x && g.y === y && g.workspace === workspace;
+                return g && Number.isFinite(g.x) && Number.isFinite(g.y) &&
+                    g.x === x && g.y === y && g.workspace === workspace;
             });
             if (here)
                 return here.id;
@@ -429,23 +453,21 @@ export default class XNotePlacementExtension extends Extension {
         return free[0]?.id ?? null;
     }
 
-    async _identify(win, existing) {
+    async _identify(win, existing, cancellable) {
         const title = win.get_title() ?? '';
-        let pads = await this._pads();
-        if (!this._tracked)
+        let pads = await this._pads(cancellable);
+        if (!this._isActive(cancellable))
             return null;
         const id = this._matchPad(win, title, existing, pads);
         if (id)
             return id;
-        pads = await this._pads(true);
-        if (!this._tracked)
+        pads = await this._pads(cancellable, true);
+        if (!this._isActive(cancellable))
             return null;
         return this._matchPad(win, title, existing, pads);
     }
 
     _monitorKeys() {
-        if (this._monitorKeysCache)
-            return this._monitorKeysCache;
         const keys = [];
         for (const logical of global.backend.get_monitor_manager().get_logical_monitors()) {
             const m = logical.get_monitors()[0];
@@ -453,43 +475,43 @@ export default class XNotePlacementExtension extends Extension {
                 ? `${m.get_serial() || ''}|${m.get_connector() || ''}`
                 : null;
         }
-        this._monitorKeysCache = keys;
         return keys;
     }
 
     _monitorIndexFor(key) {
+        if (!key)
+            return null;
         const idx = this._monitorKeys().indexOf(key);
         return idx >= 0 ? idx : null;
     }
 
-    _hideNewWindow(win) {
-        try {
-            if (win.get_wm_class() !== WM_CLASS || win.get_window_type() !== Meta.WindowType.NORMAL)
-                return;
-            const actor = win.get_compositor_private();
-            if (!actor)
-                return;
-            actor.remove_all_transitions();
-            actor.opacity = 0;
+    _restoreActor(win) {
+        const actor = win.get_compositor_private();
+        if (!actor)
+            return;
+        actor.opacity = 255;
+        if (!win.minimized && (win.is_on_all_workspaces() ||
+            win.get_workspace() === global.workspace_manager.get_active_workspace()))
+            actor.show();
+        else
             actor.hide();
-            this._earlyConcealed.add(win);
-        } catch {
-        }
     }
 
-    _restoreNewWindow(win) {
-        try {
-            const actor = win.get_compositor_private();
-            if (!actor)
-                return;
-            actor.opacity = 255;
-            if (win.is_on_all_workspaces() ||
-                (win.get_workspace() === global.workspace_manager.get_active_workspace() && !win.minimized))
-                actor.show();
-            else
-                actor.hide();
-        } catch {
-        }
+    _clearAttention(win) {
+        if (win.demands_attention)
+            win.unset_demands_attention();
+    }
+
+    _hideNewWindow(win) {
+        if (win.get_wm_class() !== WM_CLASS || win.get_window_type() !== Meta.WindowType.NORMAL)
+            return;
+        const actor = win.get_compositor_private();
+        if (!actor)
+            return;
+        actor.remove_all_transitions();
+        actor.opacity = 0;
+        actor.hide();
+        this._earlyConcealed.add(win);
     }
 
     _onWindowCreated(win) {
@@ -510,48 +532,52 @@ export default class XNotePlacementExtension extends Extension {
     }
 
     _enqueueAdopt(win) {
+        const cancellable = this._ioCancellable;
+        if (!this._isActive(cancellable))
+            return;
         this._adoptChain = this._adoptChain.then(async () => {
-            if (!this._tracked)
+            if (!this._isActive(cancellable))
                 return;
-            await this._adopt(win, false);
-            if (!this._tracked)
+            await this._adopt(win, false, cancellable);
+            if (!this._isActive(cancellable))
                 return;
             const entry = this._tracked.get(win);
             const wasConcealed = this._earlyConcealed.delete(win);
             if (wasConcealed && (!entry || !entry.concealed))
-                this._restoreNewWindow(win);
+                this._restoreActor(win);
         }).catch(e => {
-            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                console.error('xnote-placement: could not adopt window', e);
-            if (this._tracked && this._earlyConcealed.delete(win))
-                this._restoreNewWindow(win);
+            reportError('xnote-placement: could not adopt window', e);
+            if (this._isActive(cancellable) && this._earlyConcealed.delete(win))
+                this._restoreActor(win);
         });
     }
 
-    async _adopt(win, existing = false) {
-        if (!win || !this._tracked || win.get_wm_class() !== WM_CLASS || this._tracked.has(win))
+    async _adopt(win, existing, cancellable) {
+        if (!win || !this._isActive(cancellable) || win.get_wm_class() !== WM_CLASS || this._tracked.has(win))
             return;
         if (win.get_window_type() !== Meta.WindowType.NORMAL || !win.get_compositor_private())
             return;
 
-        const padId = await this._identify(win, existing);
-        if (!padId || !this._tracked || this._tracked.has(win) || !win.get_compositor_private())
+        const padId = await this._identify(win, existing, cancellable);
+        if (!padId || !this._isActive(cancellable) || this._tracked.has(win) || !win.get_compositor_private())
             return;
 
         const rect = win.get_frame_rect();
         const g = this._store[padId];
         const onMonitor = !g || this._monitorIndexFor(g.monitor) !== null;
-        const inPlace = !g || (g.x === rect.x && g.y === rect.y &&
+        const inPlace = !g || (Number.isFinite(g.x) && Number.isFinite(g.y) &&
+            g.x === rect.x && g.y === rect.y &&
             g.workspace === win.get_workspace()?.index());
         const settled = existing && rect.width > 0 && rect.height > 0 && onMonitor && inPlace;
         this._claimed.set(padId, win);
         this._tracked.set(win, {padId, handlerIds: [], settled, concealed: false});
 
-        if (!settled && g)
-            this._conceal(win);
-        this._applyPlacement(win, padId);
-        if (win.demands_attention)
-            win.unset_demands_attention?.();
+        if (!settled) {
+            if (g && onMonitor)
+                this._conceal(win);
+            this._applyPlacement(win, padId);
+            this._clearAttention(win);
+        }
 
         this._tracked.get(win).handlerIds = [
             win.connect('position-changed', () => {
@@ -562,27 +588,35 @@ export default class XNotePlacementExtension extends Extension {
                     this._reveal(win);
                     this._queueSave(win);
                 } else {
-                    if (!entry.concealed)
+                    const saved = this._store[padId];
+                    const hasMonitor = !saved || this._monitorIndexFor(saved.monitor) !== null;
+                    if (!entry.concealed && saved && hasMonitor)
                         this._conceal(win);
-                    this._beginSettle(win);
+                    if (hasMonitor)
+                        this._beginSettle(win);
                     this._applyPlacement(win, padId);
-                    this._revealIfPlaced(win, padId);
                 }
             }),
             win.connect('size-changed', () => {
-                this._beginSettle(win);
-                this._applyPlacement(win, padId);
-                this._revealIfPlaced(win, padId);
-                if (this._tracked?.get(win)?.settled)
+                const entry = this._tracked?.get(win);
+                if (!entry)
+                    return;
+                if (entry.settled) {
                     this._queueSave(win);
+                } else {
+                    const saved = this._store[padId];
+                    if (!saved || this._monitorIndexFor(saved.monitor) !== null)
+                        this._beginSettle(win);
+                    this._applyPlacement(win, padId);
+                }
             }),
             win.connect('workspace-changed', () => {
                 if (this._tracked?.get(win)?.settled)
-                    this._queueSave(win);
+                    this._saveNow(win);
             }),
             win.connect('notify::demands-attention', () => {
-                if (!this._tracked?.get(win)?.settled && win.demands_attention)
-                    win.unset_demands_attention?.();
+                if (!this._tracked?.get(win)?.settled)
+                    this._clearAttention(win);
             }),
             win.connect('unmanaged', () => this._untrack(win, true)),
         ];
@@ -617,7 +651,7 @@ export default class XNotePlacementExtension extends Extension {
         const actor = win.get_compositor_private();
         if (!actor)
             return;
-        actor.remove_all_transitions?.();
+        actor.remove_all_transitions();
         actor.opacity = 0;
         actor.hide();
         entry.concealed = true;
@@ -643,21 +677,15 @@ export default class XNotePlacementExtension extends Extension {
         if (!entry.concealed)
             return;
         entry.concealed = false;
-        const actor = win.get_compositor_private();
-        if (actor) {
-            actor.opacity = 255;
-            if (win.is_on_all_workspaces() ||
-                (win.get_workspace() === global.workspace_manager.get_active_workspace() && !win.minimized))
-                actor.show();
-            else
-                actor.hide();
-        }
+        this._restoreActor(win);
     }
 
     _isPlaced(win, padId) {
         const g = this._store[padId];
         if (!g)
             return true;
+        if (!Number.isFinite(g.x) || !Number.isFinite(g.y))
+            return false;
         if (Number.isInteger(g.workspace) && win.get_workspace()?.index() !== g.workspace) {
             const idx = Math.min(g.workspace, global.workspace_manager.get_n_workspaces() - 1);
             if (idx >= 0 && win.get_workspace()?.index() !== idx)
@@ -679,15 +707,13 @@ export default class XNotePlacementExtension extends Extension {
         const entry = this._tracked?.get(win);
         if (!entry?.concealed)
             return;
-        if (!entry.settled && win.demands_attention)
-            win.unset_demands_attention?.();
+        if (!entry.settled)
+            this._clearAttention(win);
         if (this._isPlaced(win, padId))
             this._reveal(win);
     }
 
     _applyPlacement(win, padId) {
-        if (!this._tracked?.get(win)?.settled && win.demands_attention)
-            win.unset_demands_attention?.();
         const g = this._store[padId];
         if (!g)
             return;
@@ -698,9 +724,11 @@ export default class XNotePlacementExtension extends Extension {
             if (idx >= 0 && win.get_workspace()?.index() !== idx)
                 win.change_workspace_by_index(idx, false);
         }
-        if (!this._tracked?.get(win)?.settled && win.demands_attention)
-            win.unset_demands_attention?.();
+        if (!this._tracked?.get(win)?.settled)
+            this._clearAttention(win);
 
+        if (!Number.isFinite(g.x) || !Number.isFinite(g.y))
+            return;
         const rect = win.get_frame_rect();
         if (rect.width <= 0 || rect.height <= 0)
             return;
@@ -717,27 +745,32 @@ export default class XNotePlacementExtension extends Extension {
         this._revealIfPlaced(win, padId);
     }
 
-    _queueSave(win) {
+    _recordGeometry(win) {
         const entry = this._tracked?.get(win);
         if (!entry)
-            return;
+            return false;
 
         const workspace = win.get_workspace();
         if (!workspace)
-            return;
+            return false;
         const monitor = this._monitorKeys()[win.get_monitor()];
         if (!monitor)
-            return;
+            return false;
         const rect = win.get_frame_rect();
         if (rect.width <= 0 || rect.height <= 0)
-            return;
+            return false;
         this._store[entry.padId] = {
             x: rect.x, y: rect.y,
             width: rect.width, height: rect.height,
             monitor,
             workspace: workspace.index(),
         };
-        this._dirty = true;
+        return true;
+    }
+
+    _queueSave(win) {
+        if (!this._recordGeometry(win))
+            return;
 
         if (this._saveTimeoutId) {
             this._removeTimeout(this._saveTimeoutId);
@@ -749,24 +782,25 @@ export default class XNotePlacementExtension extends Extension {
         });
     }
 
+    _saveNow(win) {
+        if (!this._recordGeometry(win))
+            return;
+
+        if (this._saveTimeoutId) {
+            this._removeTimeout(this._saveTimeoutId);
+            this._saveTimeoutId = 0;
+        }
+        this._saveStore();
+    }
+
     _untrack(win, flush) {
         const entry = this._tracked?.get(win);
         if (!entry)
             return;
         if (entry.concealed) {
             entry.concealed = false;
-            try {
-                const actor = win.get_compositor_private();
-                if (actor) {
-                    actor.opacity = 255;
-                    if (win.is_on_all_workspaces() ||
-                        (win.get_workspace() === global.workspace_manager.get_active_workspace() && !win.minimized))
-                        actor.show();
-                    else
-                        actor.hide();
-                }
-            } catch {
-            }
+            if (!flush)
+                this._restoreActor(win);
         }
         const revealId = this._revealTimers?.get(win);
         if (revealId) {

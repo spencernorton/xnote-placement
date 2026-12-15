@@ -60,7 +60,7 @@ def main() -> None:
     assert metadata["name"] == "XNote Placement"
     assert metadata["shell-version"] == ["50"]
     assert "version" not in metadata
-    assert metadata["version-name"] == "1.2.5"
+    assert metadata["version-name"] == "1.2.6"
     assert metadata["url"] == "https://github.com/spencernorton/xnote-placement"
 
     source = EXTENSION.read_text(encoding="utf-8")
@@ -103,6 +103,11 @@ def main() -> None:
     assert "replace_contents_bytes_async" in source
     assert "this._timeoutIds" in source
     assert "GLib.Source.remove(id)" in source
+    assert "flushStoreAsync" not in source
+    assert "grab-op-end" in source
+    assert "close_finish" in source
+    assert "Array.isArray" in source
+    assert "Number.isFinite" in source
 
     assert python_comments("#!/usr/bin/env python3\nx = 1\n") == []
     assert python_comments("x = 1  # y\n") and python_comments('def f():\n    """y"""\n')
