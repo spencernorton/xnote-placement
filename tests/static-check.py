@@ -60,7 +60,7 @@ def main() -> None:
     assert metadata["name"] == "XNote Placement"
     assert metadata["shell-version"] == ["50"]
     assert "version" not in metadata
-    assert metadata["version-name"] == "1.2.6"
+    assert metadata["version-name"] == "1.2.7"
     assert metadata["url"] == "https://github.com/spencernorton/xnote-placement"
 
     source = EXTENSION.read_text(encoding="utf-8")
@@ -108,6 +108,8 @@ def main() -> None:
     assert "close_finish" in source
     assert "Array.isArray" in source
     assert "Number.isFinite" in source
+    assert "get_sandboxed_app_id" in source
+    assert "_noteFoldersFor" in source
 
     assert python_comments("#!/usr/bin/env python3\nx = 1\n") == []
     assert python_comments("x = 1  # y\n") and python_comments('def f():\n    """y"""\n')

@@ -4,6 +4,34 @@ All notable changes to XNote Placement are documented here.
 
 ## Unreleased
 
+## 1.2.7 — 2026-12-17
+
+- Support XNote from the Snap Store. The Snap keeps its notes in
+  `~/snap/xnote/current/.config/xnote`, which earlier releases never read, so
+  Snap notes were left wherever the compositor put them. A window that Mutter
+  reports as the XNote Snap (sandboxed app id `xnote_xnote`, or
+  `xnote_<key>_xnote` for a parallel install) is matched against that
+  instance's folder. Any other XNote window is matched against
+  `~/.config/xnote`, or against the Snap's folder when `~/.config/xnote` holds
+  no notes, which covers a Snap on a system where Mutter cannot read its
+  AppArmor label.
+- Record Snap notes under their instance and id (`xnote/info-*`), so a note
+  folder copied into the Snap keeps a separate position for each copy, and the
+  copy is placed even while the original is open.
+- At unlock and login, match every note already on screen to the note saved
+  at its exact position before matching any of them by title. Until now a
+  same-titled note displaced while the screen was locked, for example by a
+  monitor change, could take the record of one still in place if it was
+  adopted first, and the two swapped places.
+- Notes already open at unlock or login no longer force a fresh read of a note
+  folder for each window that is missing from it; only newly opened notes do.
+- A note folder that cannot be read, or holds a note file that cannot be, is
+  never taken for an empty one, and an open note that finds no match in it
+  reads it once more. The notes that could be read are still matched. A note
+  whose content cannot be read is left out; until now it was taken for an
+  empty note and could be handed to a new, empty one.
+- Document installing from extensions.gnome.org.
+
 ## 1.2.6 — 2026-12-15
 
 - Stop initiating asynchronous file I/O from `disable()`: flush geometry saves

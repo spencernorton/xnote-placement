@@ -35,6 +35,22 @@ extension strips that markup the way XNote does, reproduces the title from
 `info-*` id. Before 1.1.3 it compared the raw line, and a note with a bold
 first line never matched.
 
+XNote from the Snap Store keeps its notes in its own folder,
+`~/snap/xnote/current/.config/xnote`, which releases before 1.2.7 never read.
+Mutter reports a Snap window's sandboxed app id from its AppArmor label:
+`xnote_xnote`, or `xnote_<key>_xnote` for a parallel install. Such a window is
+matched against that instance's folder only. Any other XNote window is matched
+against `~/.config/xnote`, and against the Snap's folder only when
+`~/.config/xnote` holds no notes at all. That covers a Snap on a system where
+Mutter cannot read the label without guessing between two installations: with
+notes in both folders, an unlabelled window cannot be told apart from a native
+one, so it is matched as native or not at all. A folder that cannot be read,
+or holds a note file that cannot be, never counts as empty: the notes that
+could be read are still matched, and a note whose files cannot be read is left
+out rather than given an empty title. Records for Snap notes
+are keyed by instance and id, `xnote/info-*`, so a note folder copied from one
+installation to the other keeps a separate record for each copy.
+
 Notes sharing a first line — typically several empty ones — are handed out
 in `info-*` id order among visible (`hidden 0`) notes only: a hidden note has
 no window and is never claimed when adopting a newly mapped window (since
@@ -62,15 +78,19 @@ note whose id sorts before a visible one with the same first line then
 swaps records with it for that session.
 
 If a note cannot be matched, it is left exactly where the compositor put it.
-Nothing is guessed. All reads of `~/.config/xnote` and reads/writes of
+Nothing is guessed. All reads of the note folders and reads/writes of
 `geometry.json` use asynchronous `Gio.File` operations so disk I/O never blocks
 the compositor main thread. During login and unlock bursts, `_pads()` reuses
 the parsed pad list for 250 ms so adopting every open note does not re-read
 all `info-*` and `content-*` files for each window, and falls back to an
-immediate async re-read when a newly created or renamed window is not in the
-cached list. Window adoptions are serialized in a promise queue so notes
-opening together still claim same-titled pads deterministically in `info-*` id
-order without racing on `_claimed`.
+immediate async re-read when a newly opened window is not in the cached list.
+Notes already open at login or unlock are matched against the cached list
+only: their files were written before the extension started. A read that
+fails, for the folder or any note file in it, is marked incomplete, and an
+open note that finds no match in it reads the folder once more. Window
+adoptions are serialized in a promise queue so notes opening together still
+claim same-titled pads deterministically in `info-*` id order without racing
+on `_claimed`.
 
 ## Storage
 
@@ -134,7 +154,11 @@ already has a size is adopted as settled: its next move is yours. The
 exception is a note whose saved monitor has not come back yet, which stays
 settling so that the compositor's move when the monitor returns is corrected
 rather than recorded. Notes sharing a first line are matched to the record of
-the place each one occupies, not handed out in window-stacking order. Before
+the place each one occupies, not handed out in window-stacking order: every
+note already on screen is first matched by its exact saved place, and only
+the notes left over are matched by title. Until 1.2.7 a
+note displaced while the screen was locked could take the record of a
+same-titled note still in place, if it came first in the stacking order. Before
 1.1.1 re-adopted notes were treated like new windows: a move straight after
 unlocking snapped back, and two same-titled notes could swap places.
 
