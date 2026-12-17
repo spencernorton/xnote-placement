@@ -22,9 +22,9 @@ function readTextAsync(path, decoder, cancellable) {
         file.load_contents_async(cancellable, (src, res) => {
             try {
                 const [ok, bytes] = src.load_contents_finish(res);
-                resolve(ok ? decoder.decode(bytes) : null);
-            } catch {
-                resolve(null);
+                resolve(ok ? {text: decoder.decode(bytes), failed: false} : {text: null, failed: true});
+            } catch (e) {
+                resolve({text: null, failed: !e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)});
             }
         });
     });
@@ -90,8 +90,8 @@ function listNamesAsync(dir, cancellable) {
                 let enumerator;
                 try {
                     enumerator = src.enumerate_children_finish(res);
-                } catch {
-                    resolve([]);
+                } catch (e) {
+                    resolve(e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) ? [] : null);
                     return;
                 }
                 const names = [];
@@ -116,7 +116,7 @@ function listNamesAsync(dir, cancellable) {
                         try {
                             infos = eSrc.next_files_finish(eRes);
                         } catch {
-                            closeAndResolve([]);
+                            closeAndResolve(null);
                             return;
                         }
                         if (!infos.length) {
@@ -161,6 +161,11 @@ function titleOf(content) {
         .replace(/^[ \t\n\v\f\r]+|[ \t\n\v\f\r]+$/g, '');
 }
 
+function snapInstanceOf(sandboxedAppId) {
+    const match = /^(xnote(?:_[a-z0-9]{1,10})?)_xnote$/.exec(sandboxedAppId ?? '');
+    return match ? match[1] : null;
+}
+
 export default class XNotePlacementExtension extends Extension {
     enable() {
         this._configDir = GLib.build_filenamev([GLib.get_user_config_dir(), 'xnote']);
@@ -175,9 +180,7 @@ export default class XNotePlacementExtension extends Extension {
 
         this._claimed = new Map();
         this._tracked = new Map();
-        this._padCache = null;
-        this._padCacheAt = 0;
-        this._padsLoad = null;
+        this._padCaches = new Map();
         this._laters = global.compositor.get_laters();
         this._laterIds = new Set();
         this._timeoutIds = [];
@@ -239,9 +242,8 @@ export default class XNotePlacementExtension extends Extension {
         }
         this._claimed?.clear();
         this._claimed = null;
-        this._padCache = null;
-        this._padCacheAt = 0;
-        this._padsLoad = null;
+        this._padCaches?.clear();
+        this._padCaches = null;
         this._adoptChain = null;
         this._saveChain = null;
         this._store = null;
@@ -296,13 +298,15 @@ export default class XNotePlacementExtension extends Extension {
         if (!this._isActive(cancellable))
             return;
         this._store = {...loaded, ...this._store};
-        for (const win of existingWindows) {
-            if (!this._isActive(cancellable))
-                return;
-            try {
-                await this._adopt(win, true, cancellable);
-            } catch (e) {
-                reportError('xnote-placement: could not adopt window', e);
+        for (const exactOnly of [true, false]) {
+            for (const win of existingWindows) {
+                if (!this._isActive(cancellable))
+                    return;
+                try {
+                    await this._adopt(win, true, cancellable, exactOnly);
+                } catch (e) {
+                    reportError('xnote-placement: could not adopt window', e);
+                }
             }
         }
     }
@@ -332,7 +336,7 @@ export default class XNotePlacementExtension extends Extension {
     }
 
     async _loadStore(cancellable) {
-        const text = await readTextAsync(this._storePath, this._decoder, cancellable);
+        const {text} = await readTextAsync(this._storePath, this._decoder, cancellable);
         if (!text || !this._isActive(cancellable))
             return {};
         try {
@@ -379,19 +383,22 @@ export default class XNotePlacementExtension extends Extension {
         });
     }
 
-    async _readPads(cancellable) {
-        const configDir = this._configDir;
+    async _readPads({dir, prefix}, cancellable) {
         const decoder = this._decoder;
-        if (!configDir || !decoder || !this._isActive(cancellable))
-            return [];
-        const names = await listNamesAsync(Gio.File.new_for_path(configDir), cancellable);
-        if (!this._isActive(cancellable))
-            return [];
+        if (!dir || !decoder || !this._isActive(cancellable))
+            return {pads: [], complete: false};
+        const names = await listNamesAsync(Gio.File.new_for_path(dir), cancellable);
+        if (!names || !this._isActive(cancellable))
+            return {pads: [], complete: false};
         const infoNames = names.filter(name => name.startsWith('info-') && !name.endsWith('~'));
+        let complete = true;
         const results = await Promise.all(infoNames.map(async name => {
             if (!this._isActive(cancellable))
                 return null;
-            const text = await readTextAsync(GLib.build_filenamev([configDir, name]), decoder, cancellable);
+            const info = await readTextAsync(GLib.build_filenamev([dir, name]), decoder, cancellable);
+            if (info.failed)
+                complete = false;
+            const text = info.text;
             if (!text || !this._isActive(cancellable))
                 return null;
 
@@ -402,69 +409,108 @@ export default class XNotePlacementExtension extends Extension {
             if (!contentName.startsWith('content-') || contentName.includes('/'))
                 return null;
 
-            const content = await readTextAsync(GLib.build_filenamev([configDir, contentName]), decoder, cancellable);
-            if (!this._isActive(cancellable))
+            const content = await readTextAsync(GLib.build_filenamev([dir, contentName]), decoder, cancellable);
+            if (content.failed)
+                complete = false;
+            if (content.failed || !this._isActive(cancellable))
                 return null;
-            return {id: name, title: titleOf(content ?? ''), hidden: /^hidden 1$/m.test(text)};
+            return {id: `${prefix}${name}`, title: titleOf(content.text ?? ''), hidden: /^hidden 1$/m.test(text)};
         }));
         if (!this._isActive(cancellable))
-            return [];
+            return {pads: [], complete: false};
         const pads = results.filter(Boolean);
         pads.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-        return pads;
+        return {pads, complete};
     }
 
-    async _pads(cancellable, force = false) {
+    async _pads(folder, cancellable, force = false) {
         if (!this._isActive(cancellable))
-            return [];
-        const now = GLib.get_monotonic_time();
-        if (!force && this._padCache && now - this._padCacheAt < PAD_CACHE_US)
-            return this._padCache;
-        if (!force && this._padsLoad)
-            return this._padsLoad;
-        const load = this._readPads(cancellable);
-        this._padsLoad = load;
-        try {
-            const pads = await load;
-            if (this._padsLoad === load && this._isActive(cancellable)) {
-                this._padCache = pads;
-                this._padCacheAt = GLib.get_monotonic_time();
-            }
-            return pads;
-        } finally {
-            if (this._padsLoad === load)
-                this._padsLoad = null;
+            return {pads: [], complete: false};
+        let cache = this._padCaches.get(folder.dir);
+        if (!cache) {
+            cache = {read: null, at: 0, load: null};
+            this._padCaches.set(folder.dir, cache);
         }
+        const now = GLib.get_monotonic_time();
+        if (!force && cache.read && now - cache.at < PAD_CACHE_US)
+            return cache.read;
+        if (!force && cache.load)
+            return cache.load;
+        const load = this._readPads(folder, cancellable);
+        cache.load = load;
+        try {
+            const read = await load;
+            if (cache.load === load && this._isActive(cancellable)) {
+                cache.read = read;
+                cache.at = GLib.get_monotonic_time();
+            }
+            return read;
+        } finally {
+            if (cache.load === load)
+                cache.load = null;
+        }
+    }
+
+    _noteFolder(instance) {
+        if (!instance)
+            return {dir: this._configDir, prefix: ''};
+        return {
+            dir: GLib.build_filenamev([GLib.get_home_dir(), 'snap', instance, 'current', '.config', 'xnote']),
+            prefix: `${instance}/`,
+        };
+    }
+
+    _noteFoldersFor(win) {
+        const instance = snapInstanceOf(win.get_sandboxed_app_id?.());
+        if (instance)
+            return [this._noteFolder(instance)];
+        return [this._noteFolder(null), this._noteFolder('xnote')];
+    }
+
+    _freePads(title, pads) {
+        return pads.filter(p => !p.hidden && p.title === title && !this._claimed.has(p.id));
+    }
+
+    _padInPlace(win, free) {
+        const {x, y} = win.get_frame_rect();
+        const workspace = win.get_workspace()?.index();
+        const here = free.find(p => {
+            const g = this._store[p.id];
+            return g && Number.isFinite(g.x) && Number.isFinite(g.y) &&
+                g.x === x && g.y === y && g.workspace === workspace;
+        });
+        return here?.id ?? null;
     }
 
     _matchPad(win, title, existing, pads) {
-        const free = pads.filter(p => !p.hidden && p.title === title && !this._claimed.has(p.id));
-        if (existing) {
-            const {x, y} = win.get_frame_rect();
-            const workspace = win.get_workspace()?.index();
-            const here = free.find(p => {
-                const g = this._store[p.id];
-                return g && Number.isFinite(g.x) && Number.isFinite(g.y) &&
-                    g.x === x && g.y === y && g.workspace === workspace;
-            });
-            if (here)
-                return here.id;
-        }
-        return free[0]?.id ?? null;
+        const free = this._freePads(title, pads);
+        return (existing ? this._padInPlace(win, free) : null) ?? free[0]?.id ?? null;
     }
 
-    async _identify(win, existing, cancellable) {
+    async _lookIn(folder, win, title, existing, exactOnly, cancellable) {
+        let read = null;
+        for (const force of [false, true]) {
+            if (force && existing && read.complete)
+                break;
+            read = await this._pads(folder, cancellable, force);
+            if (!this._isActive(cancellable))
+                return {id: null, read};
+            const id = exactOnly
+                ? this._padInPlace(win, this._freePads(title, read.pads))
+                : this._matchPad(win, title, existing, read.pads);
+            if (id)
+                return {id, read};
+        }
+        return {id: null, read};
+    }
+
+    async _identify(win, existing, cancellable, exactOnly = false) {
         const title = win.get_title() ?? '';
-        let pads = await this._pads(cancellable);
-        if (!this._isActive(cancellable))
-            return null;
-        const id = this._matchPad(win, title, existing, pads);
-        if (id)
-            return id;
-        pads = await this._pads(cancellable, true);
-        if (!this._isActive(cancellable))
-            return null;
-        return this._matchPad(win, title, existing, pads);
+        const [folder, fallback] = this._noteFoldersFor(win);
+        const own = await this._lookIn(folder, win, title, existing, exactOnly, cancellable);
+        if (own.id || !fallback || !own.read.complete || own.read.pads.length > 0 || !this._isActive(cancellable))
+            return own.id;
+        return (await this._lookIn(fallback, win, title, existing, exactOnly, cancellable)).id;
     }
 
     _monitorKeys() {
@@ -552,13 +598,13 @@ export default class XNotePlacementExtension extends Extension {
         });
     }
 
-    async _adopt(win, existing, cancellable) {
+    async _adopt(win, existing, cancellable, exactOnly = false) {
         if (!win || !this._isActive(cancellable) || win.get_wm_class() !== WM_CLASS || this._tracked.has(win))
             return;
         if (win.get_window_type() !== Meta.WindowType.NORMAL || !win.get_compositor_private())
             return;
 
-        const padId = await this._identify(win, existing, cancellable);
+        const padId = await this._identify(win, existing, cancellable, exactOnly);
         if (!padId || !this._isActive(cancellable) || this._tracked.has(win) || !win.get_compositor_private())
             return;
 

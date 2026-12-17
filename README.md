@@ -62,7 +62,14 @@ the stored place and records nothing, which converges without a magic delay.
 ## Install
 
 It needs a GNOME Shell 50 session on Wayland and XNote 3.0.2 or later (3.2.3
-or later to tell apart notes that share a first line exactly).
+or later to tell apart notes that share a first line exactly). XNote from the
+Snap Store works too, with XNote Placement 1.2.7 or later.
+
+### From extensions.gnome.org
+
+Install [XNote Placement](https://extensions.gnome.org/extension/11098/xnote-placement/)
+from the GNOME Extensions website, or search for it in Extension Manager. This
+is the simplest route with XNote from the Snap Store.
 
 ### Ubuntu 26.04 — from the APT repository
 
@@ -92,9 +99,9 @@ install -m 0644 extension.js metadata.json \
 ```
 
 After installing from source, log out and back in, then `gnome-extensions
-enable xnote-placement@spencercnorton.github.io`. The APT repository is the
-only release channel: the extension is not listed on extensions.gnome.org,
-and releases carry no extension zip. It does nothing on X11.
+enable xnote-placement@spencercnorton.github.io`. Releases are published on
+extensions.gnome.org and in the APT repository; GitHub releases carry the
+Debian package and the source. It does nothing on X11.
 
 **Upgrading from 1.0.x:** the extension's UUID changed to
 `xnote-placement@spencercnorton.github.io`. Disable the 1.0.x extension,
@@ -113,8 +120,9 @@ in, enable it. Saved geometry is kept — the state directory did not change.
 
 | Path | Purpose |
 |---|---|
-| `~/.local/state/xnote-placement/geometry.json` | One record per note: position, size, monitor (serial and connector) and workspace. Directory `0700`, file `0600`. |
+| `~/.local/state/xnote-placement/geometry.json` | One record per note, keyed by its `info-*` id (`xnote/info-*` for a Snap note): position, size, monitor (serial and connector) and workspace. Directory `0700`, file `0600`. |
 | `~/.config/xnote/info-*`, `content-*` | XNote's own note files. Read only: which content file belongs to which note, whether it is hidden, and the first line of each note, to match a window to its record. |
+| `~/snap/xnote/current/.config/xnote/info-*`, `content-*` | The same files for XNote from the Snap Store, read the same way. |
 
 Nothing leaves the machine: the extension has no network functionality.
 
