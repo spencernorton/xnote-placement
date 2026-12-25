@@ -4,6 +4,8 @@ All notable changes to XNote Placement are documented here.
 
 ## Unreleased
 
+- The package no longer accepts a GNOME 51 beta, which the extension does not support.
+
 ## 1.2.7 — 2026-12-17
 
 - Support XNote from the Snap Store. The Snap keeps its notes in

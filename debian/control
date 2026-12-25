@@ -12,7 +12,7 @@ Architecture: all
 Depends:
  ${misc:Depends},
  gnome-shell (>= 50),
- gnome-shell (<< 51)
+ gnome-shell (<< 51~)
 Recommends:
  xnote,
  norvi-archive-keyring
